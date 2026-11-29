@@ -130,8 +130,7 @@ def tailscale_services() -> typing.List[PeerInfo]:
             # Clean up and normalize hostname
             host = host.rstrip(".").lower()
             
-            # If the service hostname includes a domain (e.g. contains dots), 
-            # strip off the domain part so it behaves cleanly with --domain
+            # If the service hostname includes a domain, strip off the domain part
             if "." in host:
                 host = host.split(".")[0]
 
@@ -264,7 +263,11 @@ def main(argv: typing.List[str] = None) -> int:
     me = Path(argv[0]).resolve()
     print("\n".join(hosts_lines))
     print("Add this line to /etc/crontab to run this script automatically:")
-    print(f"*/5 * * * * /usr/bin/python3 {me} --domain ts -s")
+    
+    # Use args.domain dynamically if provided
+    domain_flag = f" --domain {args.domain}" if args.domain else ""
+    shared_flag = " -s" if args.include_shared else ""
+    print(f"*/5 * * * * /usr/bin/python3 {me}{domain_flag}{shared_flag}")
 
     return 0
 
