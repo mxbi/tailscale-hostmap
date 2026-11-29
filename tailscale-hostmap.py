@@ -1,5 +1,5 @@
 #!/bin/env python3
-"""Map tailscale hosts into /etc/hosts."""
+"""Map tailscale hosts and services into /etc/hosts."""
 import argparse
 import datetime
 import json
@@ -36,7 +36,7 @@ def is_valid_addr(addr: str) -> bool:
 
 @dataclass
 class PeerInfo:
-    """Information about tailscale peers."""
+    """Information about tailscale peers or services."""
 
     host: str
     addr: str
@@ -104,14 +104,68 @@ def tailscale_peers() -> typing.List[PeerInfo]:
 
     return peers
 
-def format_hosts_lines(peers: typing.List[PeerInfo]) -> typing.List[str]:
-    """Format peers into lines for /etc/hosts."""
-    # line-up columns
-    if len(list(valid_peers(peers))) == 0:
-        raise Exception("No valid peers found.")
 
-    maxaddr = max(len(peer.addr) for peer in valid_peers(peers))
-    maxhost = max(len(peer.hostname()) for peer in valid_peers(peers))
+def tailscale_services() -> typing.List[PeerInfo]:
+    """Get Tailscale Services info from tailscale service list."""
+    if not args.services:
+        return []
+    
+    services = []
+    try:
+        output = subprocess.check_output([args.ts_binary, "service", "list", "--json"])
+        services_data = json.loads(output)
+        
+        if isinstance(services_data, dict):
+            items = services_data.get("Services", []) or services_data.get("services", [])
+        elif isinstance(services_data, list):
+            items = services_data
+        else:
+            items = []
+
+        for svc in items:
+            host = svc.get("Hostname") or svc.get("Name") or svc.get("DisplayName")
+            if not host:
+                continue
+            
+            # Clean up and normalize hostname
+            host = host.rstrip(".").lower()
+            
+            # If the service hostname includes a domain, strip off the domain part
+            if "." in host:
+                host = host.split(".")[0]
+
+            ips = svc.get("IPs") or svc.get("IP") or svc.get("Addrs") or []
+            if isinstance(ips, str):
+                ips = [ips]
+            
+            display_name = svc.get("DisplayName") or svc.get("name")
+            comments = ["tailscale-service"]
+            if display_name and display_name.lower() != host:
+                comments.append(f"display: {display_name}")
+
+            for ipaddr in ips:
+                services.append(
+                    PeerInfo(
+                        host=host,
+                        addr=ipaddr,
+                        comments=comments,
+                    )
+                )
+    except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError):
+        # Gracefully handle older tailscale versions or if service list fails
+        pass
+
+    return services
+
+
+def format_hosts_lines(peers: typing.List[PeerInfo]) -> typing.List[str]:
+    """Format peers and services into lines for /etc/hosts."""
+    valid_list = list(valid_peers(peers))
+    if len(valid_list) == 0:
+        raise Exception("No valid peers or services found.")
+
+    maxaddr = max(len(peer.addr) for peer in valid_list)
+    maxhost = max(len(peer.hostname()) for peer in valid_list)
     fmt_str = f"{{:<{maxaddr}}}\t{{:<{maxhost}}}\t{{}}"
 
     return (
@@ -119,17 +173,15 @@ def format_hosts_lines(peers: typing.List[PeerInfo]) -> typing.List[str]:
             HOSTS_BEGIN,
             f"# modified {datetime.datetime.now().isoformat()}",
         ]
-        + [peer.host_line(fmt_str) for peer in valid_peers(peers)]
+        + [peer.host_line(fmt_str) for peer in valid_list]
         + [HOSTS_END]
     )
 
 
 def update_hosts(hosts_lines: typing.List[str]) -> typing.List[str]:
-    """Update hosts file with tailscale peers."""
-    # read old file
+    """Update hosts file with tailscale peers and services."""
     old_etc_hosts = Path(args.hosts_file).read_text(encoding="utf-8")
 
-    # remove old entries
     new_etc_hosts = re.sub(
         rf"{HOSTS_BEGIN}.*{HOSTS_END}",
         "",
@@ -170,6 +222,13 @@ def main(argv: typing.List[str] = None) -> int:
         help="Add this flag to also include shared machines in DNS",
     )
     parser.add_argument(
+        "--no-services",
+        dest="services",
+        default=True,
+        action="store_false",
+        help="Do not include Tailscale Services in the hostmap",
+    )
+    parser.add_argument(
         "--ts-binary",
         default="/usr/bin/tailscale",
         help="The location of the tailscale binary to call. Defaults to /usr/bin/tailscale",
@@ -196,14 +255,19 @@ def main(argv: typing.List[str] = None) -> int:
     global args
     args = parser.parse_args()
 
-    # do the update
-    hosts_lines = update_hosts(format_hosts_lines(tailscale_peers()))
+    # Combine regular peers and tailnet services
+    all_entries = tailscale_peers() + tailscale_services()
+    hosts_lines = update_hosts(format_hosts_lines(all_entries))
 
     # report status
     me = Path(argv[0]).resolve()
     print("\n".join(hosts_lines))
     print("Add this line to /etc/crontab to run this script automatically:")
-    print(f"*/5 * * * * /usr/bin/python3 {me} --domain ts -s")
+    
+    # Use args.domain dynamically if provided
+    domain_flag = f" --domain {args.domain}" if args.domain else ""
+    shared_flag = " -s" if args.include_shared else ""
+    print(f"*/5 * * * * /usr/bin/python3 {me}{domain_flag}{shared_flag}")
 
     return 0
 
